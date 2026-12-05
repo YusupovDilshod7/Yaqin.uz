@@ -75,6 +75,7 @@ async function startServer() {
         'tsconfig.json',
         'vite.config.ts',
         'server.ts',
+        'vercel.json',
         'metadata.json',
         '.env.example',
         '.gitignore',
