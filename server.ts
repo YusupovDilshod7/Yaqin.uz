@@ -100,9 +100,9 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="yaqin-uz.zip"'
+        'attachment; filename="yaqin-uz-vercel.zip"'
       );
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.send(buffer);
     } catch (err) {
       console.error('ZIP export failed:', err);
