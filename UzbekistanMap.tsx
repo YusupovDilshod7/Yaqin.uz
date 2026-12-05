@@ -48,6 +48,7 @@ const DARK_TILES =
   'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
 const LIGHT_TILES =
   'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+const OSM_FALLBACK_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
 export function UzbekistanMap({
   userLocation,
@@ -128,11 +129,19 @@ export function UzbekistanMap({
 
     L.control.zoom({position: 'topright'}).addTo(map);
 
+    let fallbackApplied = false;
     const tiles = L.tileLayer(isDark ? DARK_TILES : LIGHT_TILES, {
       attribution: '&copy; OpenStreetMap &copy; CARTO',
       subdomains: 'abcd',
       maxZoom: 19,
-    }).addTo(map);
+    });
+    tiles.on('tileerror', () => {
+      if (!fallbackApplied) {
+        fallbackApplied = true;
+        tiles.setUrl(OSM_FALLBACK_TILES);
+      }
+    });
+    tiles.addTo(map);
 
     const markersGroup = L.layerGroup().addTo(map);
 

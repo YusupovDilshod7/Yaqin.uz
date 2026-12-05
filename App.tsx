@@ -603,7 +603,7 @@ function MainWorkspace() {
               {t.footer.coverage}
             </p>
             <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              © {new Date().getFullYear()} Yaqin.uz · OpenStreetMap & OSRM
+              © {new Date().getFullYear()} Yaqin.uz · Leaflet & OpenStreetMap
             </p>
           </div>
         </div>

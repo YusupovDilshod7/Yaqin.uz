@@ -199,7 +199,7 @@ export const UZBEKISTAN_REGIONS: RegionItem[] = [
   },
 ];
 
-// Brand presets only store search keywords & visual styling; all live branches, coordinates, addresses, and hours come directly from Google Maps Places API (New).
+// Brand presets store search keywords & visual styling matched against our local Uzbekistan branch catalog.
 export const POPULAR_BRANDS: BrandPreset[] = [
   {
     id: 'safia',

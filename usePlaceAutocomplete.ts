@@ -1,143 +1,122 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useMemo, useState} from 'react';
 import type {Language, LatLngPoint, PlaceSuggestionItem} from '../types';
+import {UZBEKISTAN_REGIONS} from '../data/uzbekistan';
+import {
+  LOCAL_UZBEKISTAN_PLACES,
+  UZBEKISTAN_LANDMARKS,
+} from '../data/uzbekistanPlaces';
+import {getDistanceMeters} from '../utils/geo';
 
-interface PhotonAutocompleteFeature {
-  geometry?: {
-    coordinates?: [number, number];
-  };
-  properties?: {
-    osm_type?: string;
-    osm_id?: number;
-    name?: string;
-    street?: string;
-    housenumber?: string;
-    locality?: string;
-    district?: string;
-    city?: string;
-    state?: string;
-    countrycode?: string;
-  };
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[‘’'`´!?,.-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
-
-const UZ_BBOX = '55.9,37.1,73.2,45.6';
 
 export function usePlaceAutocomplete(
   inputValue: string,
   biasCenter: LatLngPoint,
-  _language: Language,
+  language: Language,
   enabled: boolean
 ) {
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const [suggestions, setSuggestions] = useState<PlaceSuggestionItem[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-
+  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const trimmed = inputValue.trim();
-  const biasLat = biasCenter.lat.toFixed(3);
-  const biasLng = biasCenter.lng.toFixed(3);
 
-  useEffect(() => {
-    if (!enabled) return;
-
-    if (trimmed.length < 2) {
-      lastFetchedKeyRef.current = null;
-      setSuggestions((prev) => (prev.length > 0 ? [] : prev));
-      setIsLoading(false);
-      return;
+  const suggestions: PlaceSuggestionItem[] = useMemo(() => {
+    if (!enabled || trimmed.length < 2 || dismissedQuery === trimmed) {
+      return [];
     }
 
-    const requestKey = `${trimmed}::${biasLat},${biasLng}`;
-    if (lastFetchedKeyRef.current === requestKey) return;
+    const q = normalizeText(trimmed);
+    if (!q) return [];
 
-    const controller = new AbortController();
-    let completed = false;
+    interface RankedItem {
+      item: PlaceSuggestionItem;
+      score: number;
+      distance: number;
+    }
 
-    const timerId = window.setTimeout(async () => {
-      if (controller.signal.aborted) return;
-      lastFetchedKeyRef.current = requestKey;
-      setIsLoading(true);
+    const candidates: RankedItem[] = [];
+    const seen = new Set<string>();
 
-      try {
-        const url = new URL('https://photon.komoot.io/api/');
-        url.searchParams.set('q', trimmed);
-        url.searchParams.set('lat', biasLat);
-        url.searchParams.set('lon', biasLng);
-        url.searchParams.set('limit', '6');
-        url.searchParams.set('bbox', UZ_BBOX);
+    const pushCandidate = (
+      item: PlaceSuggestionItem,
+      searchable: string,
+      boost: number
+    ) => {
+      const key = `${item.label.toLowerCase()}::${item.location.lat.toFixed(3)},${item.location.lng.toFixed(3)}`;
+      if (seen.has(key)) return;
 
-        const res = await fetch(url.toString(), {signal: controller.signal});
-        if (!res.ok) throw new Error('Autocomplete request failed');
-        const data = (await res.json()) as {
-          features?: PhotonAutocompleteFeature[];
-        };
+      const normHay = normalizeText(searchable);
+      if (!normHay.includes(q)) return;
 
-        if (controller.signal.aborted) return;
-        completed = true;
-
-        const mapped: PlaceSuggestionItem[] = [];
-        const seen = new Set<string>();
-
-        for (const feat of data.features ?? []) {
-          const coords = feat.geometry?.coordinates;
-          const p = feat.properties;
-          if (!coords || coords.length < 2 || !p) continue;
-          if (p.countrycode && p.countrycode.toUpperCase() !== 'UZ') continue;
-
-          const primary =
-            p.name ||
-            (p.street
-              ? p.housenumber
-                ? `${p.street}, ${p.housenumber}`
-                : p.street
-              : p.district || p.city);
-          if (!primary) continue;
-
-          const sub = [
-            p.name && p.street ? p.street : null,
-            p.locality || p.district,
-            p.city || p.state,
-          ]
-            .filter(Boolean)
-            .join(', ');
-
-          const fullLabel = sub ? `${primary}, ${sub}` : primary;
-          if (seen.has(fullLabel.toLowerCase())) continue;
-          seen.add(fullLabel.toLowerCase());
-
-          mapped.push({
-            id: `${p.osm_type ?? 'N'}-${p.osm_id ?? mapped.length}-${coords[1].toFixed(4)}`,
-            label: primary,
-            sublabel: sub || undefined,
-            location: {lat: coords[1], lng: coords[0]},
-          });
-        }
-
-        setSuggestions(mapped);
-        setIsLoading(false);
-      } catch {
-        if (controller.signal.aborted) return;
-        completed = true;
-        setSuggestions([]);
-        setIsLoading(false);
-      }
-    }, 260);
-
-    return () => {
-      controller.abort();
-      window.clearTimeout(timerId);
-      if (!completed) {
-        if (lastFetchedKeyRef.current === requestKey) {
-          lastFetchedKeyRef.current = null;
-        }
-        setIsLoading(false);
-      }
+      seen.add(key);
+      const startsWith = normalizeText(item.label).startsWith(q) ? 10 : 0;
+      const dist = getDistanceMeters(biasCenter, item.location);
+      candidates.push({
+        item,
+        score: boost + startsWith,
+        distance: dist,
+      });
     };
-  }, [trimmed, biasLat, biasLng, enabled]);
+
+    // 1. Uzbekistan Regions
+    for (const reg of UZBEKISTAN_REGIONS) {
+      if (reg.id === 'all') continue;
+      const label = reg.name[language];
+      pushCandidate(
+        {
+          id: `reg-${reg.id}`,
+          label,
+          sublabel: reg.subtitle[language],
+          location: reg.center,
+        },
+        `${reg.name.uz} ${reg.name.ru} ${reg.name.en} ${reg.subtitle[language]}`,
+        20
+      );
+    }
+
+    // 2. Popular Landmarks & Districts
+    for (const lm of UZBEKISTAN_LANDMARKS) {
+      pushCandidate(
+        {
+          id: lm.id,
+          label: lm.label,
+          sublabel: lm.sublabel,
+          location: {lat: lm.lat, lng: lm.lng},
+        },
+        `${lm.label} ${lm.sublabel} ${lm.keywords.join(' ')}`,
+        15
+      );
+    }
+
+    // 3. Local Uzbekistan Branches
+    for (const place of LOCAL_UZBEKISTAN_PLACES) {
+      pushCandidate(
+        {
+          id: `ac-${place.id}`,
+          label: place.displayName,
+          sublabel: place.formattedAddress,
+          location: {lat: place.lat, lng: place.lng},
+        },
+        `${place.displayName} ${place.brand ?? ''} ${place.formattedAddress} ${place.keywords.join(' ')}`,
+        8
+      );
+    }
+
+    candidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.distance - b.distance;
+    });
+
+    return candidates.slice(0, 6).map((c) => c.item);
+  }, [trimmed, biasCenter, language, enabled, dismissedQuery]);
 
   const resetSession = useCallback(() => {
-    lastFetchedKeyRef.current = null;
-    setSuggestions([]);
-    setIsLoading(false);
-  }, []);
+    setDismissedQuery(trimmed || null);
+  }, [trimmed]);
 
-  return {suggestions, isLoading, resetSession};
+  return {suggestions, isLoading: false, resetSession};
 }
