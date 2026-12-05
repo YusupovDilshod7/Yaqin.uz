@@ -1,6 +1,0 @@
-{
-  "name": "Yaqin.uz",
-  "description": "O'zbekiston bo'ylab sizga eng yaqin kafe, brend va barcha filiallarni aniq koordinatalar va xarita orqali tez topuvchi aqlli platforma.",
-  "requestFramePermissions": ["geolocation"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
