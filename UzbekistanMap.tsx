@@ -1,13 +1,7 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
-import {
-  AdvancedMarker,
-  ColorScheme,
-  InfoWindow,
-  Map as GoogleMap,
-  useMap,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
-import {Car, ExternalLink, Footprints, Navigation, Star, X} from 'lucide-react';
+import {useEffect, useRef} from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import {Car, Footprints, X} from 'lucide-react';
 import type {
   BranchPlace,
   Language,
@@ -17,7 +11,7 @@ import type {
 } from '../types';
 import type {TranslationSchema} from '../i18n/translations';
 import {formatCoords, formatDistance, formatDuration} from '../utils/geo';
-import {RoutePolylineOverlay} from '../hooks/useRouteCalculator';
+import {useRouteCalculator} from '../hooks/useRouteCalculator';
 
 export type MapPickMode = 'none' | 'origin' | 'destination';
 
@@ -50,103 +44,10 @@ interface UzbekistanMapProps {
   t: TranslationSchema;
 }
 
-function MapCameraSync({
-  focusTarget,
-  branches,
-  routeActive,
-}: {
-  focusTarget: {center: LatLngPoint; zoom: number; seq: number};
-  branches: BranchPlace[];
-  routeActive: boolean;
-}) {
-  const map = useMap();
-  const coreLib = useMapsLibrary('core');
-  const lastSeqRef = useRef<number>(-1);
-  const lastBranchIdsRef = useRef<string>('');
-
-  useEffect(() => {
-    if (!map) return;
-    if (lastSeqRef.current !== focusTarget.seq) {
-      lastSeqRef.current = focusTarget.seq;
-      map.panTo(focusTarget.center);
-      map.setZoom(focusTarget.zoom);
-    }
-  }, [
-    map,
-    focusTarget.center.lat,
-    focusTarget.center.lng,
-    focusTarget.zoom,
-    focusTarget.seq,
-  ]);
-
-  useEffect(() => {
-    if (!map || !coreLib || routeActive || branches.length === 0) return;
-    const signature = branches.map((b) => b.id).join(',');
-    if (lastBranchIdsRef.current === signature) return;
-    lastBranchIdsRef.current = signature;
-
-    const bounds = new coreLib.LatLngBounds();
-    let count = 0;
-    branches.slice(0, 12).forEach((b) => {
-      bounds.extend(b.location);
-      count++;
-    });
-    if (count > 1) {
-      map.fitBounds(bounds, {top: 64, right: 48, bottom: 64, left: 48});
-    } else if (count === 1) {
-      map.panTo(branches[0].location);
-      map.setZoom(15);
-    }
-  }, [map, coreLib, branches, routeActive]);
-
-  return null;
-}
-
-function BranchMarkerItem({
-  branch,
-  index,
-  isSelected,
-  onSelect,
-}: {
-  branch: BranchPlace;
-  index: number;
-  isSelected: boolean;
-  onSelect: (
-    branch: BranchPlace,
-    marker: google.maps.marker.AdvancedMarkerElement | null
-  ) => void;
-}) {
-  const markerRef = useRef<google.maps.marker.AdvancedMarkerElement | null>(
-    null
-  );
-
-  const setRef = useCallback(
-    (m: google.maps.marker.AdvancedMarkerElement | null) => {
-      markerRef.current = m;
-    },
-    []
-  );
-
-  return (
-    <AdvancedMarker
-      ref={setRef}
-      position={branch.location}
-      title={branch.displayName}
-      zIndex={isSelected ? 50 : 20 - Math.min(index, 19)}
-      onClick={() => onSelect(branch, markerRef.current)}
-    >
-      <div
-        className={`flex items-center justify-center rounded-full font-mono text-xs font-bold tabular-nums shadow-lg transition-transform duration-150 ${
-          isSelected
-            ? 'h-9 min-w-[36px] px-2.5 bg-amber-500 text-slate-950 ring-4 ring-amber-400/40 scale-110'
-            : 'h-7 min-w-[28px] px-2 bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950 border border-white/80 dark:border-slate-900 hover:scale-110'
-        }`}
-      >
-        {index + 1}
-      </div>
-    </AdvancedMarker>
-  );
-}
+const DARK_TILES =
+  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+const LIGHT_TILES =
+  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
 
 export function UzbekistanMap({
   userLocation,
@@ -171,35 +72,343 @@ export function UzbekistanMap({
   isDark,
   t,
 }: UzbekistanMapProps) {
-  const [activeAnchor, setActiveAnchor] =
-    useState<google.maps.marker.AdvancedMarkerElement | null>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const markersLayerRef = useRef<L.LayerGroup | null>(null);
+  const originMarkerRef = useRef<L.Marker | null>(null);
+  const customDestMarkerRef = useRef<L.Marker | null>(null);
+  const routeLayerRef = useRef<L.Polyline | null>(null);
 
-  const handleMarkerSelect = useCallback(
-    (
-      branch: BranchPlace,
-      marker: google.maps.marker.AdvancedMarkerElement | null
-    ) => {
-      onSelectBranch(branch);
-      setActiveAnchor(marker);
-      setInfoOpen(true);
-    },
-    [onSelectBranch]
-  );
+  const lastSeqRef = useRef<number>(-1);
+  const lastBranchSigRef = useRef<string>('');
+  const mapPickModeRef = useRef<MapPickMode>(mapPickMode);
+  const callbacksRef = useRef({
+    onPickOriginOnMap,
+    onPickDestinationOnMap,
+    onSelectBranch,
+    onRequestRoute,
+  });
 
   useEffect(() => {
-    if (!selectedBranch) {
-      setInfoOpen(false);
-      setActiveAnchor(null);
-    }
-  }, [selectedBranch]);
+    mapPickModeRef.current = mapPickMode;
+  }, [mapPickMode]);
 
-  const routeTargetIsCustom =
-    Boolean(routeTarget) && !branches.some((b) => b.id === routeTarget?.id);
+  useEffect(() => {
+    callbacksRef.current = {
+      onPickOriginOnMap,
+      onPickDestinationOnMap,
+      onSelectBranch,
+      onRequestRoute,
+    };
+  }, [
+    onPickOriginOnMap,
+    onPickDestinationOnMap,
+    onSelectBranch,
+    onRequestRoute,
+  ]);
+
+  const {path: routePath} = useRouteCalculator(
+    routeTarget ? userLocation : null,
+    routeTarget ? routeTarget.location : null,
+    travelMode,
+    onRouteSummaryChange
+  );
+
+  // Initialize Leaflet Map cleanly
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: [mapFocusTarget.center.lat, mapFocusTarget.center.lng],
+      zoom: mapFocusTarget.zoom,
+      zoomControl: false,
+      attributionControl: true,
+    });
+
+    L.control.zoom({position: 'topright'}).addTo(map);
+
+    const tiles = L.tileLayer(isDark ? DARK_TILES : LIGHT_TILES, {
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+      subdomains: 'abcd',
+      maxZoom: 19,
+    }).addTo(map);
+
+    const markersGroup = L.layerGroup().addTo(map);
+
+    map.on('click', (ev: L.LeafletMouseEvent) => {
+      const mode = mapPickModeRef.current;
+      if (mode === 'origin') {
+        callbacksRef.current.onPickOriginOnMap({
+          lat: ev.latlng.lat,
+          lng: ev.latlng.lng,
+        });
+      } else if (mode === 'destination') {
+        callbacksRef.current.onPickDestinationOnMap({
+          lat: ev.latlng.lat,
+          lng: ev.latlng.lng,
+        });
+      }
+    });
+
+    mapRef.current = map;
+    tileLayerRef.current = tiles;
+    markersLayerRef.current = markersGroup;
+
+    // Ensure Leaflet recalculates size when switching mobile tabs/views
+    const resizeObserver = new ResizeObserver(() => {
+      map.invalidateSize({animate: false});
+    });
+    resizeObserver.observe(containerRef.current);
+
+    return () => {
+      resizeObserver.disconnect();
+      map.remove();
+      mapRef.current = null;
+      tileLayerRef.current = null;
+      markersLayerRef.current = null;
+      originMarkerRef.current = null;
+      customDestMarkerRef.current = null;
+      routeLayerRef.current = null;
+    };
+  }, []);
+
+  // Swap Dark/Light map tiles dynamically
+  useEffect(() => {
+    if (!tileLayerRef.current) return;
+    tileLayerRef.current.setUrl(isDark ? DARK_TILES : LIGHT_TILES);
+  }, [isDark]);
+
+  // Sync camera focus target
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (lastSeqRef.current !== mapFocusTarget.seq) {
+      lastSeqRef.current = mapFocusTarget.seq;
+      map.flyTo(
+        [mapFocusTarget.center.lat, mapFocusTarget.center.lng],
+        mapFocusTarget.zoom,
+        {duration: 0.45}
+      );
+    }
+  }, [
+    mapFocusTarget.center.lat,
+    mapFocusTarget.center.lng,
+    mapFocusTarget.zoom,
+    mapFocusTarget.seq,
+  ]);
+
+  // Render A (User Origin) Marker
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const icon = L.divIcon({
+      className: '',
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+      html: `<div style="position:relative;display:flex;align-items:center;justify-content:center;width:32px;height:32px;">
+        <span style="position:absolute;inset:0;border-radius:9999px;background:rgba(16,185,129,0.28);"></span>
+        <div style="position:relative;width:26px;height:26px;border-radius:9999px;background:#10b981;border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;font-family:monospace;font-size:11px;font-weight:700;color:#020617;">A</div>
+      </div>`,
+    });
+
+    if (originMarkerRef.current) {
+      originMarkerRef.current.setLatLng([userLocation.lat, userLocation.lng]);
+      originMarkerRef.current.setIcon(icon);
+    } else {
+      originMarkerRef.current = L.marker(
+        [userLocation.lat, userLocation.lng],
+        {icon, zIndexOffset: 600}
+      ).addTo(map);
+    }
+  }, [userLocation.lat, userLocation.lng]);
+
+  // Render Custom Destination Marker (B) when destination is outside branch list
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const isCustom =
+      Boolean(routeTarget) && !branches.some((b) => b.id === routeTarget?.id);
+
+    if (!isCustom || !routeTarget) {
+      if (customDestMarkerRef.current) {
+        customDestMarkerRef.current.remove();
+        customDestMarkerRef.current = null;
+      }
+      return;
+    }
+
+    const icon = L.divIcon({
+      className: '',
+      iconSize: [30, 30],
+      iconAnchor: [15, 15],
+      html: `<div style="width:30px;height:30px;border-radius:9999px;background:#f59e0b;border:2px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;font-family:monospace;font-size:12px;font-weight:700;color:#020617;">B</div>`,
+    });
+
+    if (customDestMarkerRef.current) {
+      customDestMarkerRef.current.setLatLng([
+        routeTarget.location.lat,
+        routeTarget.location.lng,
+      ]);
+      customDestMarkerRef.current.setIcon(icon);
+    } else {
+      customDestMarkerRef.current = L.marker(
+        [routeTarget.location.lat, routeTarget.location.lng],
+        {icon, zIndexOffset: 580}
+      ).addTo(map);
+    }
+  }, [routeTarget, branches]);
+
+  // Render Branch Markers & Safe DOM Popups + Fit Bounds
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = markersLayerRef.current;
+    if (!map || !group) return;
+
+    group.clearLayers();
+
+    branches.forEach((branch, idx) => {
+      const isSelected = selectedBranch?.id === branch.id;
+      const bg = isSelected
+        ? '#f59e0b'
+        : isDark
+          ? '#f1f5f9'
+          : '#0f172a';
+      const fg = isSelected
+        ? '#020617'
+        : isDark
+          ? '#020617'
+          : '#ffffff';
+      const ring = isSelected ? '0 0 0 4px rgba(245,158,11,0.35)' : '0 2px 8px rgba(0,0,0,0.35)';
+      const size = isSelected ? 34 : 28;
+
+      const icon = L.divIcon({
+        className: '',
+        iconSize: [size, size],
+        iconAnchor: [size / 2, size / 2],
+        html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};color:${fg};border:2px solid rgba(255,255,255,0.9);box-shadow:${ring};display:flex;align-items:center;justify-content:center;font-family:monospace;font-size:12px;font-weight:700;">${idx + 1}</div>`,
+      });
+
+      const marker = L.marker([branch.location.lat, branch.location.lng], {
+        icon,
+        zIndexOffset: isSelected ? 500 : 200 - Math.min(idx, 100),
+      });
+
+      // Build popup safely with DOM nodes (no innerHTML XSS risk)
+      const popupRoot = document.createElement('div');
+      popupRoot.style.minWidth = '200px';
+      popupRoot.style.maxWidth = '250px';
+      popupRoot.style.fontFamily = 'inherit';
+
+      const titleEl = document.createElement('div');
+      titleEl.textContent = branch.displayName;
+      titleEl.style.fontWeight = '700';
+      titleEl.style.fontSize = '13px';
+      titleEl.style.color = '#0f172a';
+      titleEl.style.marginBottom = '4px';
+      popupRoot.appendChild(titleEl);
+
+      if (branch.formattedAddress) {
+        const addrEl = document.createElement('div');
+        addrEl.textContent = branch.formattedAddress;
+        addrEl.style.fontSize = '11px';
+        addrEl.style.color = '#475569';
+        addrEl.style.marginBottom = '6px';
+        addrEl.style.lineHeight = '1.35';
+        popupRoot.appendChild(addrEl);
+      }
+
+      const metaEl = document.createElement('div');
+      metaEl.textContent = `${formatDistance(branch.distanceMeters, t.results.meters, t.results.kilometers)} · ${formatCoords(branch.location)}`;
+      metaEl.style.fontSize = '11px';
+      metaEl.style.fontFamily = 'monospace';
+      metaEl.style.color = '#64748b';
+      metaEl.style.marginBottom = '8px';
+      popupRoot.appendChild(metaEl);
+
+      const routeBtn = document.createElement('button');
+      routeBtn.type = 'button';
+      routeBtn.textContent = t.results.showRoute;
+      routeBtn.style.width = '100%';
+      routeBtn.style.padding = '7px 10px';
+      routeBtn.style.borderRadius = '8px';
+      routeBtn.style.background = '#0f172a';
+      routeBtn.style.color = '#ffffff';
+      routeBtn.style.fontSize = '12px';
+      routeBtn.style.fontWeight = '600';
+      routeBtn.style.border = 'none';
+      routeBtn.style.cursor = 'pointer';
+      routeBtn.onclick = (e) => {
+        e.stopPropagation();
+        callbacksRef.current.onRequestRoute(branch);
+        marker.closePopup();
+      };
+      popupRoot.appendChild(routeBtn);
+
+      marker.bindPopup(popupRoot, {closeButton: true});
+      marker.on('click', () => {
+        callbacksRef.current.onSelectBranch(branch);
+      });
+
+      marker.addTo(group);
+      if (isSelected) {
+        marker.openPopup();
+      }
+    });
+
+    const sig = branches.map((b) => b.id).join(',');
+    if (!routeTarget && branches.length > 0 && lastBranchSigRef.current !== sig) {
+      lastBranchSigRef.current = sig;
+      const bounds = L.latLngBounds(
+        branches.slice(0, 12).map((b) => [b.location.lat, b.location.lng])
+      );
+      if (branches.length > 1) {
+        map.fitBounds(bounds, {padding: [44, 44], maxZoom: 15});
+      } else {
+        map.flyTo([branches[0].location.lat, branches[0].location.lng], 15, {
+          duration: 0.4,
+        });
+      }
+    }
+  }, [
+    branches,
+    selectedBranch?.id,
+    isDark,
+    routeTarget,
+    t.results.meters,
+    t.results.kilometers,
+    t.results.showRoute,
+  ]);
+
+  // Draw Live Route Polyline & Fit Route Bounds
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (routeLayerRef.current) {
+      routeLayerRef.current.remove();
+      routeLayerRef.current = null;
+    }
+
+    if (!routeTarget || routePath.length === 0) return;
+
+    const latLngs: L.LatLngExpression[] = routePath.map((p) => [p.lat, p.lng]);
+    const poly = L.polyline(latLngs, {
+      color: '#F59E0B',
+      weight: 5,
+      opacity: 0.92,
+      lineJoin: 'round',
+    }).addTo(map);
+
+    routeLayerRef.current = poly;
+    map.fitBounds(poly.getBounds(), {padding: [52, 52], maxZoom: 16});
+  }, [routePath, routeTarget]);
 
   return (
     <div
-      className={`relative w-full ${mobileHeightClass} lg:h-[620px] rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 ${
+      className={`relative isolate z-0 w-full ${mobileHeightClass} lg:h-[620px] rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 ${
         mapPickMode !== 'none'
           ? 'cursor-crosshair ring-2 ring-amber-500'
           : ''
@@ -207,7 +416,7 @@ export function UzbekistanMap({
     >
       {mapPickMode !== 'none' && (
         <div
-          className={`absolute top-2.5 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-20px)] flex items-center gap-2 pl-3.5 pr-1.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold shadow-lg ${
+          className={`absolute top-2.5 left-1/2 -translate-x-1/2 z-[1000] max-w-[calc(100%-20px)] flex items-center gap-2 pl-3.5 pr-1.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold shadow-lg ${
             mapPickMode === 'origin'
               ? 'bg-emerald-500 text-slate-950'
               : 'bg-amber-500 text-slate-950'
@@ -231,7 +440,7 @@ export function UzbekistanMap({
 
       {/* Floating Route HUD Overlay on Map when routing to any destination */}
       {routeTarget && (
-        <div className="absolute bottom-2.5 left-2.5 right-2.5 sm:bottom-3 sm:left-3 sm:right-auto sm:min-w-[330px] sm:max-w-[420px] z-20 p-3 sm:p-3.5 rounded-xl bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-xl space-y-2">
+        <div className="absolute bottom-2.5 left-2.5 right-2.5 sm:bottom-3 sm:left-3 sm:right-auto sm:min-w-[330px] sm:max-w-[420px] z-[1000] p-3 sm:p-3.5 rounded-xl bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-xl space-y-2">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400">
@@ -299,145 +508,8 @@ export function UzbekistanMap({
         </div>
       )}
 
-      <GoogleMap
-        mapId="DEMO_MAP_ID"
-        colorScheme={isDark ? ColorScheme.DARK : ColorScheme.LIGHT}
-        defaultCenter={mapFocusTarget.center}
-        defaultZoom={mapFocusTarget.zoom}
-        gestureHandling="greedy"
-        disableDefaultUI={false}
-        mapTypeControl={false}
-        streetViewControl={false}
-        fullscreenControl={true}
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        style={{width: '100%', height: '100%'}}
-        onClick={(ev) => {
-          if (mapPickMode === 'origin' && ev.detail.latLng) {
-            onPickOriginOnMap({
-              lat: ev.detail.latLng.lat,
-              lng: ev.detail.latLng.lng,
-            });
-          } else if (mapPickMode === 'destination' && ev.detail.latLng) {
-            onPickDestinationOnMap({
-              lat: ev.detail.latLng.lat,
-              lng: ev.detail.latLng.lng,
-            });
-          } else {
-            setInfoOpen(false);
-          }
-        }}
-      >
-        <MapCameraSync
-          focusTarget={mapFocusTarget}
-          branches={branches}
-          routeActive={Boolean(routeTarget)}
-        />
-
-        {/* User Current / Dropped Location Marker (A) */}
-        <AdvancedMarker position={userLocation} zIndex={60} title="A">
-          <div className="relative flex items-center justify-center">
-            <span className="absolute h-10 w-10 rounded-full bg-emerald-500/25 animate-ping" />
-            <div className="relative h-7 w-7 rounded-full bg-emerald-500 border-2 border-white dark:border-slate-950 shadow-md flex items-center justify-center font-mono text-[11px] font-bold text-slate-950">
-              A
-            </div>
-          </div>
-        </AdvancedMarker>
-
-        {/* Custom Destination Marker (B) when destination is outside branch results */}
-        {routeTargetIsCustom && routeTarget && (
-          <AdvancedMarker
-            position={routeTarget.location}
-            zIndex={58}
-            title={routeTarget.displayName}
-          >
-            <div className="h-8 w-8 rounded-full bg-amber-500 border-2 border-white dark:border-slate-950 shadow-lg flex items-center justify-center font-mono text-xs font-bold text-slate-950">
-              B
-            </div>
-          </AdvancedMarker>
-        )}
-
-        {/* Branch Markers */}
-        {branches.map((branch, idx) => (
-          <BranchMarkerItem
-            key={branch.id}
-            branch={branch}
-            index={idx}
-            isSelected={selectedBranch?.id === branch.id}
-            onSelect={handleMarkerSelect}
-          />
-        ))}
-
-        {/* Anchored InfoWindow for Selected Branch */}
-        {infoOpen && selectedBranch && activeAnchor && (
-          <InfoWindow
-            anchor={activeAnchor}
-            maxWidth={290}
-            onCloseClick={() => setInfoOpen(false)}
-          >
-            <div className="p-1 text-slate-900 space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <h4 className="font-semibold text-sm leading-snug text-slate-950">
-                  {selectedBranch.displayName}
-                </h4>
-                {selectedBranch.rating != null && (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-600 shrink-0 tabular-nums">
-                    <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
-                    {selectedBranch.rating.toFixed(1)}
-                  </span>
-                )}
-              </div>
-
-              {selectedBranch.formattedAddress && (
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  {selectedBranch.formattedAddress}
-                </p>
-              )}
-
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 tabular-nums pt-1 border-t border-slate-200">
-                <span>
-                  {formatDistance(
-                    selectedBranch.distanceMeters,
-                    t.results.meters,
-                    t.results.kilometers
-                  )}{' '}
-                  {t.results.away}
-                </span>
-                <span>{formatCoords(selectedBranch.location)}</span>
-              </div>
-
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => onRequestRoute(selectedBranch)}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors cursor-pointer"
-                >
-                  <Navigation className="w-3.5 h-3.5" />
-                  {t.results.showRoute}
-                </button>
-                {selectedBranch.googleMapsURI && (
-                  <a
-                    href={selectedBranch.googleMapsURI}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center p-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 transition-colors"
-                    title={t.results.openInMaps}
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                )}
-              </div>
-            </div>
-          </InfoWindow>
-        )}
-
-        {/* Live Route Polyline */}
-        <RoutePolylineOverlay
-          origin={routeTarget ? userLocation : null}
-          destination={routeTarget ? routeTarget.location : null}
-          travelMode={travelMode}
-          onSummaryChange={onRouteSummaryChange}
-        />
-      </GoogleMap>
+      {/* Map Mount Container */}
+      <div ref={containerRef} className="w-full h-full" />
     </div>
   );
 }

@@ -1,5 +1,4 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {useMapsLibrary} from '@vis.gl/react-google-maps';
 import type {BranchPlace, Language, LatLngPoint} from '../types';
 import {getDistanceMeters} from '../utils/geo';
 
@@ -16,36 +15,111 @@ export interface PlacesSearchParams {
   triggerSeq: number;
 }
 
-function isQuotaError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return (
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('OVER_QUERY_LIMIT') ||
-    msg.includes('Quota')
+interface PhotonFeature {
+  geometry?: {
+    coordinates?: [number, number];
+  };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    osm_key?: string;
+    osm_value?: string;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    locality?: string;
+    district?: string;
+    city?: string;
+    state?: string;
+    countrycode?: string;
+  };
+}
+
+interface NominatimItem {
+  place_id: number;
+  osm_type?: string;
+  osm_id?: number;
+  lat: string;
+  lon: string;
+  category?: string;
+  type?: string;
+  name?: string;
+  display_name: string;
+  address?: Record<string, string>;
+}
+
+const UZ_BBOX = '55.9,37.1,73.2,45.6';
+
+function isInsideUzbekistan(pt: LatLngPoint): boolean {
+  return pt.lat >= 37.0 && pt.lat <= 45.7 && pt.lng >= 55.8 && pt.lng <= 73.3;
+}
+
+function buildViewbox(center: LatLngPoint, radiusMeters: number): string {
+  const latDelta = Math.min(Math.max(radiusMeters / 111320, 0.03), 1.8);
+  const lngDelta = Math.min(
+    Math.max(
+      radiusMeters / (111320 * Math.cos((center.lat * Math.PI) / 180)),
+      0.04
+    ),
+    2.4
   );
+  const left = (center.lng - lngDelta).toFixed(5);
+  const top = (center.lat + latDelta).toFixed(5);
+  const right = (center.lng + lngDelta).toFixed(5);
+  const bottom = (center.lat - latDelta).toFixed(5);
+  return `${left},${top},${right},${bottom}`;
 }
 
-function toLatLngPoint(
-  loc: google.maps.LatLng | google.maps.LatLngLiteral | null | undefined
-): LatLngPoint | null {
-  if (!loc) return null;
-  const lat = typeof loc.lat === 'function' ? loc.lat() : loc.lat;
-  const lng = typeof loc.lng === 'function' ? loc.lng() : loc.lng;
-  if (typeof lat !== 'number' || typeof lng !== 'number') return null;
-  return {lat, lng};
+function formatPhotonAddress(p: NonNullable<PhotonFeature['properties']>): string {
+  const parts = [
+    p.street ? (p.housenumber ? `${p.street}, ${p.housenumber}` : p.street) : null,
+    p.locality || p.district,
+    p.city || p.state,
+  ].filter(Boolean);
+  return parts.join(', ');
 }
 
-const UZBEKISTAN_BOUNDS: google.maps.LatLngBoundsLiteral = {
-  south: 37.1,
-  west: 55.9,
-  north: 45.6,
-  east: 73.2,
-};
+function getCategorySearchConfig(includedType: string): {
+  nominatimQueries: string[];
+  photonTag?: string;
+  photonQuery: string;
+} {
+  switch (includedType) {
+    case 'restaurant':
+      return {
+        nominatimQueries: ['restaurant'],
+        photonTag: 'amenity:restaurant',
+        photonQuery: 'restaurant',
+      };
+    case 'bakery':
+      return {
+        nominatimQueries: ['bakery', 'confectionery'],
+        photonTag: 'shop:bakery',
+        photonQuery: 'bakery',
+      };
+    case 'supermarket':
+      return {
+        nominatimQueries: ['supermarket'],
+        photonTag: 'shop:supermarket',
+        photonQuery: 'supermarket',
+      };
+    case 'pharmacy':
+      return {
+        nominatimQueries: ['pharmacy'],
+        photonTag: 'amenity:pharmacy',
+        photonQuery: 'pharmacy',
+      };
+    case 'cafe':
+    default:
+      return {
+        nominatimQueries: ['cafe'],
+        photonTag: 'amenity:cafe',
+        photonQuery: 'cafe',
+      };
+  }
+}
 
 export function useUzbekistanPlaces(params: PlacesSearchParams) {
-  const placesLib = useMapsLibrary('places');
-
   const [branches, setBranches] = useState<BranchPlace[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,11 +134,9 @@ export function useUzbekistanPlaces(params: PlacesSearchParams) {
   const centerLat = params.searchCenter.lat;
   const centerLng = params.searchCenter.lng;
   const clampedRadius = Math.min(Math.max(params.radiusMeters, 1000), 50000);
-  const includedType = params.includedType ?? '';
+  const includedType = params.includedType ?? 'cafe';
 
   useEffect(() => {
-    if (!placesLib) return;
-
     const requestKey = [
       trimmedQuery,
       userLat.toFixed(4),
@@ -84,7 +156,7 @@ export function useUzbekistanPlaces(params: PlacesSearchParams) {
     if (lastFetchedKeyRef.current === requestKey) return;
     lastFetchedKeyRef.current = requestKey;
 
-    let cancelled = false;
+    const controller = new AbortController();
     const reqId = ++requestIdRef.current;
 
     setIsLoading(true);
@@ -92,145 +164,215 @@ export function useUzbekistanPlaces(params: PlacesSearchParams) {
 
     const runSearch = async () => {
       try {
-        const fields = [
-          'id',
-          'displayName',
-          'formattedAddress',
-          'location',
-          'rating',
-          'userRatingCount',
-          'businessStatus',
-          'regularOpeningHours',
-          'googleMapsURI',
-          'photos',
-          'primaryType',
-        ];
+        const collected: BranchPlace[] = [];
+        const seenKeys = new Set<string>();
 
-        let rawPlaces: google.maps.places.Place[] = [];
+        const addPlace = (place: BranchPlace) => {
+          if (!isInsideUzbekistan(place.location)) return;
+          const dedupKey = `${place.displayName.toLowerCase()}::${place.location.lat.toFixed(4)},${place.location.lng.toFixed(4)}`;
+          if (seenKeys.has(dedupKey)) return;
+          seenKeys.add(dedupKey);
+          collected.push(place);
+        };
 
         if (trimmedQuery.length > 0) {
-          const locationText = params.nationwide
-            ? `${trimmedQuery}, Uzbekistan`
-            : params.regionName
-              ? `${trimmedQuery}, ${params.regionName}, Uzbekistan`
-              : trimmedQuery;
+          const regionSuffix =
+            !params.nationwide && params.regionName ? ` ${params.regionName}` : '';
 
-          const textRequest: google.maps.places.SearchByTextRequest = {
-            textQuery: locationText,
-            fields,
-            ...(params.nationwide
-              ? {locationRestriction: UZBEKISTAN_BOUNDS}
-              : {
-                  locationBias: {
-                    center: {lat: centerLat, lng: centerLng},
-                    radius: clampedRadius,
-                  },
-                }),
-            ...(params.openNowOnly ? {isOpenNow: true} : {}),
-            maxResultCount: 20,
-            region: 'UZ',
-            language: params.language,
-            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
-          };
+          const photonUrl = new URL('https://photon.komoot.io/api/');
+          photonUrl.searchParams.set('q', `${trimmedQuery}${regionSuffix}`);
+          photonUrl.searchParams.set('lat', String(centerLat));
+          photonUrl.searchParams.set('lon', String(centerLng));
+          photonUrl.searchParams.set('limit', '30');
+          photonUrl.searchParams.set('bbox', UZ_BBOX);
 
-          const response = await placesLib.Place.searchByText(textRequest);
-          rawPlaces = response.places ?? [];
+          const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
+          nomUrl.searchParams.set('q', `${trimmedQuery}${regionSuffix}`);
+          nomUrl.searchParams.set('format', 'jsonv2');
+          nomUrl.searchParams.set('countrycodes', 'uz');
+          nomUrl.searchParams.set('addressdetails', '1');
+          nomUrl.searchParams.set('limit', '25');
+          if (!params.nationwide) {
+            nomUrl.searchParams.set(
+              'viewbox',
+              buildViewbox({lat: centerLat, lng: centerLng}, clampedRadius)
+            );
+          }
+
+          const [photonRes, nomRes] = await Promise.allSettled([
+            fetch(photonUrl.toString(), {signal: controller.signal}),
+            fetch(nomUrl.toString(), {
+              signal: controller.signal,
+              headers: {'Accept-Language': params.language},
+            }),
+          ]);
+
+          if (photonRes.status === 'fulfilled' && photonRes.value.ok) {
+            const data = (await photonRes.value.json()) as {
+              features?: PhotonFeature[];
+            };
+            for (const feat of data.features ?? []) {
+              const coords = feat.geometry?.coordinates;
+              const props = feat.properties;
+              if (!coords || coords.length < 2 || !props) continue;
+              if (props.countrycode && props.countrycode.toUpperCase() !== 'UZ') {
+                continue;
+              }
+              const loc = {lat: coords[1], lng: coords[0]};
+              const title = props.name || trimmedQuery;
+              addPlace({
+                id: `osm-${props.osm_type ?? 'N'}-${props.osm_id ?? `${loc.lat.toFixed(5)}-${loc.lng.toFixed(5)}`}`,
+                displayName: title,
+                formattedAddress: formatPhotonAddress(props),
+                location: loc,
+                primaryType: props.osm_value ?? props.osm_key ?? null,
+                openNow: null,
+                googleMapsURI: `https://maps.google.com/?q=${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`,
+                distanceMeters: getDistanceMeters(
+                  {lat: userLat, lng: userLng},
+                  loc
+                ),
+              });
+            }
+          }
+
+          if (nomRes.status === 'fulfilled' && nomRes.value.ok) {
+            const items = (await nomRes.value.json()) as NominatimItem[];
+            for (const item of items) {
+              const lat = Number(item.lat);
+              const lng = Number(item.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+              const loc = {lat, lng};
+              const fallbackName =
+                item.display_name.split(',')[0]?.trim() || trimmedQuery;
+              addPlace({
+                id: `nom-${item.osm_type ?? 'n'}-${item.osm_id ?? item.place_id}`,
+                displayName: item.name || fallbackName,
+                formattedAddress: item.display_name,
+                location: loc,
+                primaryType: item.type ?? item.category ?? null,
+                openNow: null,
+                googleMapsURI: `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`,
+                distanceMeters: getDistanceMeters(
+                  {lat: userLat, lng: userLng},
+                  loc
+                ),
+              });
+            }
+          }
         } else {
-          const nearbyRequest: google.maps.places.SearchNearbyRequest = {
-            fields,
-            locationRestriction: {
-              center: {lat: centerLat, lng: centerLng},
-              radius: clampedRadius,
-            },
-            includedPrimaryTypes: includedType
-              ? [includedType]
-              : ['cafe', 'bakery', 'restaurant'],
-            rankPreference: placesLib.SearchNearbyRankPreference.DISTANCE,
-            maxResultCount: 20,
-            region: 'UZ',
-            language: params.language,
-            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
-          };
+          const catConfig = getCategorySearchConfig(includedType);
+          const viewbox = buildViewbox(
+            {lat: centerLat, lng: centerLng},
+            clampedRadius
+          );
 
-          const response = await placesLib.Place.searchNearby(nearbyRequest);
-          rawPlaces = response.places ?? [];
+          const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
+          nomUrl.searchParams.set('q', catConfig.nominatimQueries[0]);
+          nomUrl.searchParams.set('format', 'jsonv2');
+          nomUrl.searchParams.set('countrycodes', 'uz');
+          nomUrl.searchParams.set('addressdetails', '1');
+          nomUrl.searchParams.set('viewbox', viewbox);
+          nomUrl.searchParams.set('bounded', '1');
+          nomUrl.searchParams.set('limit', '20');
+
+          const photonUrl = new URL('https://photon.komoot.io/api/');
+          photonUrl.searchParams.set(
+            'q',
+            params.regionName
+              ? `${catConfig.photonQuery} ${params.regionName}`
+              : catConfig.photonQuery
+          );
+          if (catConfig.photonTag) {
+            photonUrl.searchParams.set('osm_tag', catConfig.photonTag);
+          }
+          photonUrl.searchParams.set('lat', String(centerLat));
+          photonUrl.searchParams.set('lon', String(centerLng));
+          photonUrl.searchParams.set('limit', '20');
+          photonUrl.searchParams.set('bbox', UZ_BBOX);
+
+          const [nomRes, photonRes] = await Promise.allSettled([
+            fetch(nomUrl.toString(), {
+              signal: controller.signal,
+              headers: {'Accept-Language': params.language},
+            }),
+            fetch(photonUrl.toString(), {signal: controller.signal}),
+          ]);
+
+          if (nomRes.status === 'fulfilled' && nomRes.value.ok) {
+            const items = (await nomRes.value.json()) as NominatimItem[];
+            for (const item of items) {
+              const lat = Number(item.lat);
+              const lng = Number(item.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+              const loc = {lat, lng};
+              const fallbackName =
+                item.display_name.split(',')[0]?.trim() ||
+                catConfig.photonQuery;
+              addPlace({
+                id: `nom-${item.osm_type ?? 'n'}-${item.osm_id ?? item.place_id}`,
+                displayName: item.name || fallbackName,
+                formattedAddress: item.display_name,
+                location: loc,
+                primaryType: item.type ?? item.category ?? includedType,
+                openNow: null,
+                googleMapsURI: `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`,
+                distanceMeters: getDistanceMeters(
+                  {lat: userLat, lng: userLng},
+                  loc
+                ),
+              });
+            }
+          }
+
+          if (photonRes.status === 'fulfilled' && photonRes.value.ok) {
+            const data = (await photonRes.value.json()) as {
+              features?: PhotonFeature[];
+            };
+            for (const feat of data.features ?? []) {
+              const coords = feat.geometry?.coordinates;
+              const props = feat.properties;
+              if (!coords || coords.length < 2 || !props) continue;
+              if (props.countrycode && props.countrycode.toUpperCase() !== 'UZ') {
+                continue;
+              }
+              const loc = {lat: coords[1], lng: coords[0]};
+              const distFromCenter = getDistanceMeters(
+                {lat: centerLat, lng: centerLng},
+                loc
+              );
+              if (!params.nationwide && distFromCenter > clampedRadius * 1.4) {
+                continue;
+              }
+              addPlace({
+                id: `osm-${props.osm_type ?? 'N'}-${props.osm_id ?? `${loc.lat.toFixed(5)}-${loc.lng.toFixed(5)}`}`,
+                displayName: props.name || catConfig.photonQuery,
+                formattedAddress: formatPhotonAddress(props),
+                location: loc,
+                primaryType: props.osm_value ?? includedType,
+                openNow: null,
+                googleMapsURI: `https://maps.google.com/?q=${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`,
+                distanceMeters: getDistanceMeters(
+                  {lat: userLat, lng: userLng},
+                  loc
+                ),
+              });
+            }
+          }
         }
 
-        if (cancelled || reqId !== requestIdRef.current) return;
+        if (controller.signal.aborted || reqId !== requestIdRef.current) return;
 
-        const mapped: BranchPlace[] = await Promise.all(
-          rawPlaces.map(async (p) => {
-            const loc = toLatLngPoint(p.location) ?? {
-              lat: centerLat,
-              lng: centerLng,
-            };
-            let openNow: boolean | null = null;
-            try {
-              if (p.regularOpeningHours) {
-                const openStatus = await p.isOpen();
-                if (typeof openStatus === 'boolean') {
-                  openNow = openStatus;
-                }
-              }
-            } catch {
-              openNow = null;
-            }
-
-            let photoUrl: string | null = null;
-            let photoAttribution: string | null = null;
-            if (p.photos && p.photos.length > 0) {
-              try {
-                photoUrl = p.photos[0].getURI({maxWidth: 480});
-                photoAttribution =
-                  p.photos[0].authorAttributions?.[0]?.displayName ?? null;
-              } catch {
-                photoUrl = null;
-              }
-            }
-
-            return {
-              id: p.id,
-              displayName: p.displayName ?? trimmedQuery,
-              formattedAddress: p.formattedAddress ?? '',
-              location: loc,
-              rating: p.rating ?? null,
-              userRatingCount: p.userRatingCount ?? null,
-              businessStatus: p.businessStatus ?? null,
-              openNow,
-              googleMapsURI: p.googleMapsURI ?? null,
-              photoUrl,
-              photoAttribution,
-              primaryType: p.primaryType ?? null,
-              distanceMeters: getDistanceMeters(
-                {lat: userLat, lng: userLng},
-                loc
-              ),
-              placeRef: p,
-            };
-          })
-        );
-
-        if (cancelled || reqId !== requestIdRef.current) return;
-
-        const filtered = params.openNowOnly
-          ? mapped.filter((b) => b.openNow !== false)
-          : mapped;
-
-        // Sort nearest to user location first
-        filtered.sort(
+        collected.sort(
           (a, b) => (a.distanceMeters ?? 0) - (b.distanceMeters ?? 0)
         );
 
-        setBranches(filtered);
+        setBranches(collected.slice(0, 25));
         setIsLoading(false);
       } catch (err: unknown) {
-        if (cancelled || reqId !== requestIdRef.current) return;
-        // Tier 2: Check for quota exhaustion and keep lastFetchedKeyRef latched (no auto-retry)
-        if (isQuotaError(err)) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
+        if (controller.signal.aborted || reqId !== requestIdRef.current) return;
         setError(
-          err instanceof Error ? err.message : 'Places search failed.'
+          err instanceof Error ? err.message : 'Unable to fetch places.'
         );
         setBranches([]);
         setIsLoading(false);
@@ -240,10 +382,9 @@ export function useUzbekistanPlaces(params: PlacesSearchParams) {
     void runSearch();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
-    placesLib,
     trimmedQuery,
     userLat,
     userLng,
@@ -270,6 +411,6 @@ export function useUzbekistanPlaces(params: PlacesSearchParams) {
     isLoading,
     error,
     retry,
-    isReady: Boolean(placesLib),
+    isReady: true,
   };
 }

@@ -1,149 +1,114 @@
 import {useEffect, useRef, useState} from 'react';
-import {useMap, useMapsLibrary} from '@vis.gl/react-google-maps';
 import type {LatLngPoint, RouteSummary, TravelModeOption} from '../types';
 
-interface RouteOverlayProps {
-  origin: LatLngPoint | null;
-  destination: LatLngPoint | null;
-  travelMode: TravelModeOption;
-  onSummaryChange: (summary: RouteSummary | null, loading: boolean, error: string | null) => void;
+interface RouteCalculatorResult {
+  path: LatLngPoint[];
+  summary: RouteSummary | null;
+  loading: boolean;
+  error: string | null;
 }
 
-export function RoutePolylineOverlay({
-  origin,
-  destination,
-  travelMode,
-  onSummaryChange,
-}: RouteOverlayProps) {
-  const map = useMap();
-  const routesLib = useMapsLibrary('routes');
+export function useRouteCalculator(
+  origin: LatLngPoint | null,
+  destination: LatLngPoint | null,
+  travelMode: TravelModeOption,
+  onSummaryChange?: (
+    summary: RouteSummary | null,
+    loading: boolean,
+    error: string | null
+  ) => void
+): RouteCalculatorResult {
+  const [state, setState] = useState<RouteCalculatorResult>({
+    path: [],
+    summary: null,
+    loading: false,
+    error: null,
+  });
 
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const inFlightRef = useRef<{
-    key: string;
-    promise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
-  } | null>(null);
   const onSummaryRef = useRef(onSummaryChange);
-  const [, setTick] = useState(0);
-
   useEffect(() => {
     onSummaryRef.current = onSummaryChange;
   });
 
-  const originKey = origin ? `${origin.lat},${origin.lng}` : '';
-  const destKey = destination ? `${destination.lat},${destination.lng}` : '';
+  const originKey = origin ? `${origin.lat.toFixed(5)},${origin.lng.toFixed(5)}` : '';
+  const destKey = destination
+    ? `${destination.lat.toFixed(5)},${destination.lng.toFixed(5)}`
+    : '';
 
   useEffect(() => {
-    if (!originKey || !destKey) {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
-      inFlightRef.current = null;
-      onSummaryRef.current(null, false, null);
+    if (!originKey || !destKey || !origin || !destination) {
+      const empty: RouteCalculatorResult = {
+        path: [],
+        summary: null,
+        loading: false,
+        error: null,
+      };
+      setState(empty);
+      onSummaryRef.current?.(null, false, null);
       return;
     }
 
-    if (!routesLib || !map || !origin || !destination) {
-      return;
-    }
+    const controller = new AbortController();
+    setState((prev) => ({...prev, loading: true, error: null}));
+    onSummaryRef.current?.(null, true, null);
 
-    const requestKey = `${originKey}->${destKey}:${travelMode}`;
-    if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
-        if (p.getMap() !== map) p.setMap(map);
-      });
-      return;
-    }
+    const fetchRoute = async () => {
+      try {
+        const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson`;
+        const res = await fetch(url, {signal: controller.signal});
+        if (!res.ok) throw new Error('Route request failed');
 
-    let cancelled = false;
-    let activePromise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
+        const data = (await res.json()) as {
+          code?: string;
+          routes?: Array<{
+            distance?: number;
+            duration?: number;
+            geometry?: {
+              coordinates?: [number, number][];
+            };
+          }>;
+        };
 
-    if (inFlightRef.current?.key === requestKey) {
-      activePromise = inFlightRef.current.promise;
-    } else {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
+        if (controller.signal.aborted) return;
 
-      activePromise = routesLib.Route.computeRoutes({
-        origin: {lat: origin.lat, lng: origin.lng},
-        destination: {lat: destination.lat, lng: destination.lng},
-        travelMode,
-        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
-      });
-      inFlightRef.current = {key: requestKey, promise: activePromise};
-    }
-
-    onSummaryRef.current(null, true, null);
-
-    activePromise
-      .then(({routes}) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-
-        if (!routes || routes.length === 0) {
-          onSummaryRef.current(null, false, 'No route found');
+        const route = data.routes?.[0];
+        const coords = route?.geometry?.coordinates;
+        if (!route || !coords || coords.length === 0) {
+          setState({
+            path: [],
+            summary: null,
+            loading: false,
+            error: 'No route found',
+          });
+          onSummaryRef.current?.(null, false, 'No route found');
           return;
         }
 
-        const primaryRoute = routes[0];
-        const newPolylines = primaryRoute.createPolylines();
-        newPolylines.forEach((polyline: google.maps.Polyline) => {
-          polyline.setOptions({
-            strokeColor: '#F59E0B',
-            strokeOpacity: 0.92,
-            strokeWeight: 6,
-          });
-          polyline.setMap(map);
-        });
-        polylinesRef.current = newPolylines;
+        const path: LatLngPoint[] = coords.map(([lng, lat]) => ({lat, lng}));
+        const distanceMeters = Math.round(route.distance ?? 0);
+        // OSRM public server returns driving duration; estimate ~4.8 km/h (1.35 m/s) for walking
+        const durationMillis =
+          travelMode === 'WALKING'
+            ? Math.round((distanceMeters / 1.35) * 1000)
+            : Math.round((route.duration ?? 0) * 1000);
 
-        if (primaryRoute.viewport) {
-          map.fitBounds(primaryRoute.viewport, 60);
-        }
+        const summary: RouteSummary = {distanceMeters, durationMillis};
+        setState({path, summary, loading: false, error: null});
+        onSummaryRef.current?.(summary, false, null);
+      } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        const msg = err instanceof Error ? err.message : 'Route failed';
+        setState({path: [], summary: null, loading: false, error: msg});
+        onSummaryRef.current?.(null, false, msg);
+      }
+    };
 
-        onSummaryRef.current(
-          {
-            distanceMeters: primaryRoute.distanceMeters ?? 0,
-            durationMillis: primaryRoute.durationMillis ?? 0,
-          },
-          false,
-          null
-        );
-        setTick((t) => t + 1);
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          msg.includes('429') ||
-          msg.includes('RESOURCE_EXHAUSTED') ||
-          msg.includes('OVER_QUERY_LIMIT')
-        ) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
-        onSummaryRef.current(null, false, msg);
-      });
+    void fetchRoute();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [routesLib, map, originKey, destKey, travelMode]);
+  }, [originKey, destKey, travelMode]);
 
-  useEffect(() => {
-    return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-    };
-  }, []);
-
-  return null;
+  return state;
 }

@@ -1,5 +1,4 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
-import {APIProvider} from '@vis.gl/react-google-maps';
 import {AnimatePresence, MotionConfig, motion} from 'motion/react';
 import type {
   BranchPlace,
@@ -22,7 +21,6 @@ import {SavedPage} from './components/SavedPage';
 import type {MapPickMode} from './components/UzbekistanMap';
 import {formatCoords, getDistanceMeters} from './utils/geo';
 
-const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '';
 const SAVED_STORAGE_KEY = 'joytop_saved_branches_v1';
 
 const DEFAULT_TASHKENT: LatLngPoint = {lat: 41.31108, lng: 69.27973};
@@ -57,11 +55,7 @@ function loadSavedBranches(): BranchPlace[] {
   }
 }
 
-interface MainWorkspaceProps {
-  quotaExceeded: boolean;
-}
-
-function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
+function MainWorkspace() {
   const initialUrl = useMemo(() => readInitialUrlState(), []);
 
   const [language, setLanguage] = useState<Language>(() => {
@@ -154,8 +148,7 @@ function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
   // Persist saved branches cleanly
   useEffect(() => {
     try {
-      const serializable = savedBranches.map(({placeRef: _ref, ...rest}) => rest);
-      localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(serializable));
+      localStorage.setItem(SAVED_STORAGE_KEY, JSON.stringify(savedBranches));
     } catch {
       // Ignore storage quota issues
     }
@@ -393,8 +386,7 @@ function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
       if (exists) {
         return prev.filter((b) => b.id !== branch.id);
       }
-      const {placeRef: _ref, ...cleanBranch} = branch;
-      return [cleanBranch, ...prev];
+      return [branch, ...prev];
     });
   }, []);
 
@@ -429,23 +421,6 @@ function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100 pb-20 md:pb-0 transition-colors duration-150">
-      {/* Required Demo Key Quota Banner */}
-      {quotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
 
       <Header
         activePage={activePage}
@@ -628,7 +603,7 @@ function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
               {t.footer.coverage}
             </p>
             <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              © {new Date().getFullYear()} Yaqin.uz · Google Maps Platform
+              © {new Date().getFullYear()} Yaqin.uz · OpenStreetMap & OSRM
             </p>
           </div>
         </div>
@@ -638,19 +613,9 @@ function MainWorkspace({quotaExceeded}: MainWorkspaceProps) {
 }
 
 export default function App() {
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
-
-  useEffect(() => {
-    const handler = () => setQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', handler);
-    return () => window.removeEventListener('gmp-quota-exceeded', handler);
-  }, []);
-
   return (
     <MotionConfig reducedMotion="user">
-      <APIProvider apiKey={MAPS_API_KEY} region="UZ">
-        <MainWorkspace quotaExceeded={quotaExceeded} />
-      </APIProvider>
+      <MainWorkspace />
     </MotionConfig>
   );
 }

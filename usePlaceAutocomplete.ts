@@ -1,22 +1,34 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {useMapsLibrary} from '@vis.gl/react-google-maps';
-import type {Language, LatLngPoint} from '../types';
+import type {Language, LatLngPoint, PlaceSuggestionItem} from '../types';
+
+interface PhotonAutocompleteFeature {
+  geometry?: {
+    coordinates?: [number, number];
+  };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    locality?: string;
+    district?: string;
+    city?: string;
+    state?: string;
+    countrycode?: string;
+  };
+}
+
+const UZ_BBOX = '55.9,37.1,73.2,45.6';
 
 export function usePlaceAutocomplete(
   inputValue: string,
   biasCenter: LatLngPoint,
-  language: Language,
+  _language: Language,
   enabled: boolean
 ) {
-  const placesLib = useMapsLibrary('places');
-
-  const sessionTokenRef =
-    useRef<google.maps.places.AutocompleteSessionToken | null>(null);
   const lastFetchedKeyRef = useRef<string | null>(null);
-
-  const [suggestions, setSuggestions] = useState<
-    google.maps.places.AutocompleteSuggestion[]
-  >([]);
+  const [suggestions, setSuggestions] = useState<PlaceSuggestionItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
   const trimmed = inputValue.trim();
@@ -24,7 +36,7 @@ export function usePlaceAutocomplete(
   const biasLng = biasCenter.lng.toFixed(3);
 
   useEffect(() => {
-    if (!placesLib || !enabled) return;
+    if (!enabled) return;
 
     if (trimmed.length < 2) {
       lastFetchedKeyRef.current = null;
@@ -33,57 +45,84 @@ export function usePlaceAutocomplete(
       return;
     }
 
-    const requestKey = `${trimmed}::${biasLat},${biasLng}::${language}`;
+    const requestKey = `${trimmed}::${biasLat},${biasLng}`;
     if (lastFetchedKeyRef.current === requestKey) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
     let completed = false;
 
-    const timerId = window.setTimeout(() => {
-      if (cancelled) return;
+    const timerId = window.setTimeout(async () => {
+      if (controller.signal.aborted) return;
       lastFetchedKeyRef.current = requestKey;
-
-      const {AutocompleteSessionToken, AutocompleteSuggestion} = placesLib;
-      if (!sessionTokenRef.current) {
-        sessionTokenRef.current = new AutocompleteSessionToken();
-      }
-
       setIsLoading(true);
 
-      AutocompleteSuggestion.fetchAutocompleteSuggestions({
-        input: trimmed,
-        sessionToken: sessionTokenRef.current,
-        includedRegionCodes: ['uz'],
-        language,
-        locationBias: {
-          center: {lat: Number(biasLat), lng: Number(biasLng)},
-          radius: 50000,
-        },
-      })
-        .then((res) => {
-          if (cancelled) return;
-          completed = true;
-          setSuggestions(res.suggestions ?? []);
-          setIsLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          completed = true;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (
-            msg.includes('429') ||
-            msg.includes('RESOURCE_EXHAUSTED') ||
-            msg.includes('OVER_QUERY_LIMIT')
-          ) {
-            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          }
-          setSuggestions([]);
-          setIsLoading(false);
-        });
-    }, 300);
+      try {
+        const url = new URL('https://photon.komoot.io/api/');
+        url.searchParams.set('q', trimmed);
+        url.searchParams.set('lat', biasLat);
+        url.searchParams.set('lon', biasLng);
+        url.searchParams.set('limit', '6');
+        url.searchParams.set('bbox', UZ_BBOX);
+
+        const res = await fetch(url.toString(), {signal: controller.signal});
+        if (!res.ok) throw new Error('Autocomplete request failed');
+        const data = (await res.json()) as {
+          features?: PhotonAutocompleteFeature[];
+        };
+
+        if (controller.signal.aborted) return;
+        completed = true;
+
+        const mapped: PlaceSuggestionItem[] = [];
+        const seen = new Set<string>();
+
+        for (const feat of data.features ?? []) {
+          const coords = feat.geometry?.coordinates;
+          const p = feat.properties;
+          if (!coords || coords.length < 2 || !p) continue;
+          if (p.countrycode && p.countrycode.toUpperCase() !== 'UZ') continue;
+
+          const primary =
+            p.name ||
+            (p.street
+              ? p.housenumber
+                ? `${p.street}, ${p.housenumber}`
+                : p.street
+              : p.district || p.city);
+          if (!primary) continue;
+
+          const sub = [
+            p.name && p.street ? p.street : null,
+            p.locality || p.district,
+            p.city || p.state,
+          ]
+            .filter(Boolean)
+            .join(', ');
+
+          const fullLabel = sub ? `${primary}, ${sub}` : primary;
+          if (seen.has(fullLabel.toLowerCase())) continue;
+          seen.add(fullLabel.toLowerCase());
+
+          mapped.push({
+            id: `${p.osm_type ?? 'N'}-${p.osm_id ?? mapped.length}-${coords[1].toFixed(4)}`,
+            label: primary,
+            sublabel: sub || undefined,
+            location: {lat: coords[1], lng: coords[0]},
+          });
+        }
+
+        setSuggestions(mapped);
+        setIsLoading(false);
+      } catch {
+        if (controller.signal.aborted) return;
+        completed = true;
+        setSuggestions([]);
+        setIsLoading(false);
+      }
+    }, 260);
 
     return () => {
-      cancelled = true;
+      controller.abort();
       window.clearTimeout(timerId);
       if (!completed) {
         if (lastFetchedKeyRef.current === requestKey) {
@@ -92,10 +131,9 @@ export function usePlaceAutocomplete(
         setIsLoading(false);
       }
     };
-  }, [placesLib, trimmed, biasLat, biasLng, language, enabled]);
+  }, [trimmed, biasLat, biasLng, enabled]);
 
   const resetSession = useCallback(() => {
-    sessionTokenRef.current = null;
     lastFetchedKeyRef.current = null;
     setSuggestions([]);
     setIsLoading(false);

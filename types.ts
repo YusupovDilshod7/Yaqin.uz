@@ -51,7 +51,13 @@ export interface BranchPlace {
   photoAttribution?: string | null;
   primaryType?: string | null;
   distanceMeters?: number;
-  placeRef?: google.maps.places.Place;
+}
+
+export interface PlaceSuggestionItem {
+  id: string;
+  label: string;
+  sublabel?: string;
+  location: LatLngPoint;
 }
 
 export interface RouteSummary {

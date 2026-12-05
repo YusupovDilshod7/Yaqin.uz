@@ -17,6 +17,7 @@ import type {
   Language,
   LatLngPoint,
   PageId,
+  PlaceSuggestionItem,
   RegionItem,
   RouteSummary,
   TravelModeOption,
@@ -190,32 +191,19 @@ export function ExplorePage({
       setOriginFocused(false);
       resetOriginSession();
       onSetCustomOrigin(parsed, formatCoords(parsed));
-    } else if (originSuggestions[0]?.placePrediction) {
-      void handleOriginSuggestionPick(originSuggestions[0]);
+    } else if (originSuggestions[0]) {
+      handleOriginSuggestionPick(originSuggestions[0]);
     }
   };
 
-  const handleOriginSuggestionPick = async (
-    suggestion: google.maps.places.AutocompleteSuggestion
-  ) => {
-    const pred = suggestion.placePrediction;
-    if (!pred) return;
-    const text = pred.text.text;
+  const handleOriginSuggestionPick = (item: PlaceSuggestionItem) => {
+    const fullLabel = item.sublabel
+      ? `${item.label}, ${item.sublabel}`
+      : item.label;
     setOriginFocused(false);
-    setOriginInput(text);
-    try {
-      const place = pred.toPlace();
-      await place.fetchFields({fields: ['location', 'displayName']});
-      resetOriginSession();
-      if (place.location) {
-        onSetCustomOrigin(
-          {lat: place.location.lat(), lng: place.location.lng()},
-          place.displayName ?? text
-        );
-      }
-    } catch {
-      resetOriginSession();
-    }
+    setOriginInput(fullLabel);
+    resetOriginSession();
+    onSetCustomOrigin(item.location, fullLabel);
   };
 
   const handleDestSubmit = (e: React.FormEvent) => {
@@ -232,32 +220,16 @@ export function ExplorePage({
     onCommitSearch(searchQuery);
   };
 
-  const handleDestSuggestionPick = async (
-    suggestion: google.maps.places.AutocompleteSuggestion
-  ) => {
-    const pred = suggestion.placePrediction;
-    if (!pred) return;
-    const text = pred.text.text;
+  const handleDestSuggestionPick = (item: PlaceSuggestionItem) => {
+    const fullLabel = item.sublabel
+      ? `${item.label}, ${item.sublabel}`
+      : item.label;
     setDestFocused(false);
-    onSearchQueryChange(text);
-    try {
-      const place = pred.toPlace();
-      await place.fetchFields({fields: ['location', 'displayName']});
-      resetDestSession();
-      if (place.location) {
-        onSelectAutocompleteDestination(
-          {lat: place.location.lat(), lng: place.location.lng()},
-          place.displayName ?? text
-        );
-        if (mobileView === 'list') setMobileView('all');
-        scrollToMapOnMobile();
-      } else {
-        onCommitSearch(text);
-      }
-    } catch {
-      resetDestSession();
-      onCommitSearch(text);
-    }
+    onSearchQueryChange(item.label);
+    resetDestSession();
+    onSelectAutocompleteDestination(item.location, fullLabel);
+    if (mobileView === 'list') setMobileView('all');
+    scrollToMapOnMobile();
   };
 
   const handleToggleMapPick = (mode: 'origin' | 'destination') => {
@@ -365,24 +337,25 @@ export function ExplorePage({
                 {/* Origin Autocomplete Dropdown */}
                 {originFocused && originSuggestions.length > 0 && (
                   <ul className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
-                    {originSuggestions.slice(0, 5).map((s) => {
-                      const pred = s.placePrediction;
-                      if (!pred) return null;
-                      return (
-                        <li key={pred.placeId || pred.text.text}>
-                          <button
-                            type="button"
-                            onPointerDown={(ev) => {
-                              ev.preventDefault();
-                              void handleOriginSuggestionPick(s);
-                            }}
-                            className="w-full min-h-[44px] text-left px-4 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-slate-800 active:bg-emerald-100 dark:active:bg-slate-700 transition-colors cursor-pointer"
-                          >
-                            {pred.text.text}
-                          </button>
-                        </li>
-                      );
-                    })}
+                    {originSuggestions.slice(0, 5).map((item) => (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onPointerDown={(ev) => {
+                            ev.preventDefault();
+                            handleOriginSuggestionPick(item);
+                          }}
+                          className="w-full min-h-[44px] text-left px-4 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-slate-800 active:bg-emerald-100 dark:active:bg-slate-700 transition-colors cursor-pointer"
+                        >
+                          <div className="font-medium truncate">{item.label}</div>
+                          {item.sublabel && (
+                            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                              {item.sublabel}
+                            </div>
+                          )}
+                        </button>
+                      </li>
+                    ))}
                   </ul>
                 )}
               </div>
@@ -466,27 +439,30 @@ export function ExplorePage({
                 {/* Destination Autocomplete Dropdown */}
                 {destFocused && destSuggestions.length > 0 && (
                   <ul className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
-                    {destSuggestions.slice(0, 5).map((s) => {
-                      const pred = s.placePrediction;
-                      if (!pred) return null;
-                      return (
-                        <li key={pred.placeId || pred.text.text}>
-                          <button
-                            type="button"
-                            onPointerDown={(ev) => {
-                              ev.preventDefault();
-                              void handleDestSuggestionPick(s);
-                            }}
-                            className="w-full min-h-[44px] text-left px-4 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-slate-800 active:bg-amber-100 dark:active:bg-slate-700 transition-colors flex items-center justify-between gap-2 cursor-pointer"
-                          >
-                            <span className="truncate">{pred.text.text}</span>
-                            <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0">
-                              {t.hero.routeToAnyPlace}
-                            </span>
-                          </button>
-                        </li>
-                      );
-                    })}
+                    {destSuggestions.slice(0, 5).map((item) => (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onPointerDown={(ev) => {
+                            ev.preventDefault();
+                            handleDestSuggestionPick(item);
+                          }}
+                          className="w-full min-h-[44px] text-left px-4 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-slate-800 active:bg-amber-100 dark:active:bg-slate-700 transition-colors flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{item.label}</div>
+                            {item.sublabel && (
+                              <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                {item.sublabel}
+                              </div>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400 shrink-0">
+                            {t.hero.routeToAnyPlace}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
                   </ul>
                 )}
               </div>
